@@ -2,6 +2,15 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import { useRef, useState, type PointerEvent } from "react";
 
+import {
+  DIDNT_CATCH,
+  HANDOFF,
+  isRepeat,
+  isUnclear,
+  MAX_ATTEMPTS,
+  NO_REPAIRS,
+  type RepairCounts,
+} from "@/lib/repair";
 import { computeTimings, type TurnMarks } from "@/lib/timings";
 import { reply, transcribe } from "@/lib/voice.functions";
 
@@ -24,7 +33,7 @@ export const Route = createFileRoute("/")({
 });
 
 type Message = { role: "user" | "assistant"; content: string };
-type Status = "idle" | "recording" | "transcribing" | "thinking" | "speaking";
+type Status = "idle" | "recording" | "transcribing" | "thinking" | "speaking" | "escalated";
 
 const HISTORY_SIZE = 6;
 
@@ -46,6 +55,7 @@ function Index() {
   const [marks, setMarks] = useState<TurnMarks | null>(null);
   const [totals, setTotals] = useState<number[]>([]);
   const [errors, setErrors] = useState<string[]>([]);
+  const [repairs, setRepairs] = useState<RepairCounts>(NO_REPAIRS);
 
   const streamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -53,8 +63,17 @@ function Index() {
   const historyRef = useRef<Message[]>([]);
   // Held so the browser does not drop the utterance before its events fire.
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  // Repair counters live in refs: a turn reads them before React has re-rendered.
+  const repairsRef = useRef<RepairCounts>(NO_REPAIRS);
+  const lastAgentRef = useRef<string | undefined>(undefined);
 
   const busy = status === "transcribing" || status === "thinking";
+  const locked = busy || status === "escalated";
+
+  function setRepairCounts(next: RepairCounts) {
+    repairsRef.current = next;
+    setRepairs(next);
+  }
 
   function fail(e: unknown) {
     setErrors((prev) => [...prev, describeError(e)]);
@@ -64,6 +83,35 @@ function Index() {
   function addMessage(message: Message) {
     historyRef.current = [...historyRef.current, message];
     setLog(historyRef.current);
+  }
+
+  /** Speak one line and record when the audio actually started. */
+  function speak(text: string, turn: TurnMarks, next: Status) {
+    if (!("speechSynthesis" in window)) {
+      return fail("speechSynthesis is not available in this browser.");
+    }
+    const utterance = new SpeechSynthesisUtterance(text);
+    utteranceRef.current = utterance;
+    utterance.onstart = () => {
+      turn.speechStart = performance.now();
+      setMarks({ ...turn });
+      const total = computeTimings(turn).total;
+      if (total !== null) setTotals((prev) => [...prev, total]);
+    };
+    utterance.onend = () => setStatus((s) => (s === "speaking" ? next : s));
+    utterance.onerror = (event) => {
+      if (event.error === "canceled" || event.error === "interrupted") return;
+      fail(`speechSynthesis error: ${event.error}`);
+    };
+    setStatus("speaking");
+    window.speechSynthesis.speak(utterance);
+  }
+
+  /** Give up and hand the caller to a human. The model is not consulted. */
+  function escalate(turn: TurnMarks) {
+    lastAgentRef.current = HANDOFF;
+    addMessage({ role: "assistant", content: HANDOFF });
+    speak(HANDOFF, turn, "escalated");
   }
 
   async function runTurn(blob: Blob, release: number) {
@@ -79,7 +127,19 @@ function Index() {
       setMarks({ ...turn });
       if (!heard.ok) return fail(heard.error);
       const text = heard.text.trim();
-      if (!text) return fail("transcribe: Groq returned an empty transcript.");
+
+      // Gate 1: nothing usable came back. Never send this to the model — a stray
+      // word is exactly what starts a clarification loop.
+      if (!text || isUnclear(text)) {
+        const unclear = repairsRef.current.unclear + 1;
+        setRepairCounts({ ...repairsRef.current, unclear });
+        if (text) addMessage({ role: "user", content: text });
+        if (unclear >= MAX_ATTEMPTS) return escalate(turn);
+        lastAgentRef.current = DIDNT_CATCH;
+        addMessage({ role: "assistant", content: DIDNT_CATCH });
+        return speak(DIDNT_CATCH, turn, "idle");
+      }
+      setRepairCounts({ ...repairsRef.current, unclear: 0 });
 
       const history = historyRef.current.slice(-HISTORY_SIZE);
       addMessage({ role: "user", content: text });
@@ -91,33 +151,37 @@ function Index() {
       turn.reply = performance.now();
       setMarks({ ...turn });
       if (!answer.ok) return fail(answer.error);
-      addMessage({ role: "assistant", content: answer.text });
 
-      if (!("speechSynthesis" in window)) {
-        return fail("speechSynthesis is not available in this browser.");
+      // Gate 2: the model is re-asking rather than progressing. One rephrase is
+      // fair; a second means this is not going to work.
+      if (isRepeat(lastAgentRef.current, answer.text)) {
+        const repeats = repairsRef.current.repeats + 1;
+        setRepairCounts({ ...repairsRef.current, repeats });
+        if (repeats >= MAX_ATTEMPTS) return escalate(turn);
+      } else {
+        setRepairCounts({ ...repairsRef.current, repeats: 0 });
       }
-      const utterance = new SpeechSynthesisUtterance(answer.text);
-      utteranceRef.current = utterance;
-      utterance.onstart = () => {
-        turn.speechStart = performance.now();
-        setMarks({ ...turn });
-        const total = computeTimings(turn).total;
-        if (total !== null) setTotals((prev) => [...prev, total]);
-      };
-      utterance.onend = () => setStatus((s) => (s === "speaking" ? "idle" : s));
-      utterance.onerror = (event) => {
-        if (event.error === "canceled" || event.error === "interrupted") return;
-        fail(`speechSynthesis error: ${event.error}`);
-      };
-      setStatus("speaking");
-      window.speechSynthesis.speak(utterance);
+
+      lastAgentRef.current = answer.text;
+      addMessage({ role: "assistant", content: answer.text });
+      speak(answer.text, turn, "idle");
     } catch (e) {
       fail(e);
     }
   }
 
+  function resetSession() {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+    historyRef.current = [];
+    lastAgentRef.current = undefined;
+    setRepairCounts(NO_REPAIRS);
+    setLog([]);
+    setMarks(null);
+    setStatus("idle");
+  }
+
   async function startRecording(e: PointerEvent<HTMLButtonElement>) {
-    if (busy || holdingRef.current) return;
+    if (locked || holdingRef.current) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     holdingRef.current = true;
     try {
@@ -178,7 +242,7 @@ function Index() {
       <div className="flex flex-col items-center gap-2">
         <button
           type="button"
-          disabled={busy}
+          disabled={locked}
           onPointerDown={(e) => void startRecording(e)}
           onPointerUp={stopRecording}
           onPointerCancel={stopRecording}
@@ -189,7 +253,29 @@ function Index() {
           Hold to talk
         </button>
         <p data-testid="status">Status: {status}</p>
+        {status === "escalated" && (
+          <p className="font-bold text-destructive">
+            Handed off to a human. Reset to start a new call.
+          </p>
+        )}
       </div>
+
+      <section className="border border-border p-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold">Repair counters</h2>
+          <button type="button" className="underline" onClick={resetSession}>
+            reset session
+          </button>
+        </div>
+        <p className="mt-1">
+          unclear input {repairs.unclear}/{MAX_ATTEMPTS} · repeated question {repairs.repeats}/
+          {MAX_ATTEMPTS}
+        </p>
+        <p className="mt-1 text-xs text-muted-foreground">
+          Either counter reaching {MAX_ATTEMPTS} hands the call to a human. Counted here in code,
+          not asked of the model.
+        </p>
+      </section>
 
       {errors.length > 0 && (
         <section className="border-2 border-destructive p-3" role="alert">
