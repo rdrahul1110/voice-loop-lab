@@ -4,7 +4,7 @@ export type ChatMessage = { role: "user" | "assistant"; content: string };
 
 const GROQ_BASE = "https://api.groq.com/openai/v1";
 export const WHISPER_MODEL = "whisper-large-v3-turbo";
-export const CHAT_MODEL = "llama-3.3-70b-versatile";
+export const CHAT_MODEL = "openai/gpt-oss-20b";
 export const SYSTEM_PROMPT =
   "You are a motor insurance claims assistant. Keep replies under 25 words. Ask one question at a time.";
 
@@ -48,6 +48,7 @@ export async function chatReply(messages: ChatMessage[], apiKey: string | undefi
       headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({
         model: CHAT_MODEL,
+        reasoning_effort: "low",
         messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages],
       }),
     });
