@@ -28,3 +28,7 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Voice loop
+- Groq is called only from server functions in `src/lib/voice.functions.ts` (helpers in `voice.server.ts`), reading `GROQ_API_KEY` from `process.env` inside the handler — why: the key must never reach the browser; Supabase edge functions are not used on this stack.
+- Server functions return provider errors verbatim as `{ ok: false, error }` — why: this is a diagnostic tool and the user wants every API error shown in full on screen.
